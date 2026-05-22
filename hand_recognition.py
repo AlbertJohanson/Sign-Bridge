@@ -4,11 +4,56 @@ import numpy as np
 import pandas as pd
 import mediapipe as mp
 from collections import deque, Counter
+import subprocess
+import sys
+import time
+import math
+from wordfreq import word_frequency
+
+
+SEGMENT_LANG = 'es'
+MAX_WORD_LEN = 20
+UNKNOWN_LOGP_PER_CHAR = math.log(1e-10)
+
+
+def segment_text(text, lang=SEGMENT_LANG):
+    """Split a run-on string like 'holaadam' into ['hola', 'adam'].
+
+    Uses dynamic programming to find the segmentation with the highest
+    total log-probability under the wordfreq corpus for `lang`.
+    """
+    text = text.lower()
+    n = len(text)
+    memo = {}
+
+    def best_from(i):
+        if i == n:
+            return 0.0, []
+        if i in memo:
+            return memo[i]
+        best_logp = -float('inf')
+        best_words = [text[i:]]
+        for j in range(i + 1, min(n, i + MAX_WORD_LEN) + 1):
+            piece = text[i:j]
+            freq = word_frequency(piece, lang)
+            piece_logp = math.log(freq) if freq > 0 else UNKNOWN_LOGP_PER_CHAR * len(piece)
+            rest_logp, rest_words = best_from(j)
+            total = piece_logp + rest_logp
+            if total > best_logp:
+                best_logp = total
+                best_words = [piece] + rest_words
+        memo[i] = (best_logp, best_words)
+        return memo[i]
+
+    _, words = best_from(0)
+    return words
+
 
 GESTURES_PATH = 'gestures.csv'
 K_NEIGHBORS = 5
 MATCH_THRESHOLD = 0.35      # max normalized distance to accept a match
 SMOOTHING_WINDOW = 7        # last N predictions used for majority vote
+PAUSE_SECONDS = 3.0         # speak the built sentence after this long with no hand
 
 # initializing mediapipe
 mpHands = mp.solutions.hands    # this performs the hand recognition
@@ -64,6 +109,13 @@ def draw_top_banner(frame, text, color):
                 cv2.FONT_HERSHEY_SIMPLEX, 1.0, color, 2)
 
 
+def draw_bottom_banner(frame, text, color):
+    h, w, _ = frame.shape
+    cv2.rectangle(frame, (0, h - 60), (w, h), (0, 0, 0), -1)
+    cv2.putText(frame, text, (15, h - 20),
+                cv2.FONT_HERSHEY_SIMPLEX, 1.0, color, 2)
+
+
 db_features, db_labels = load_gesture_db(GESTURES_PATH)
 if db_features is None:
     print(f'Warning: {GESTURES_PATH} not found. Run save_gestures.py first.')
@@ -73,8 +125,32 @@ else:
 
 prediction_history = deque(maxlen=SMOOTHING_WINDOW)
 
+
+
 # initializing webcam for video capture
 cap = cv2.VideoCapture(2)
+
+sentence_buffer = ""
+last_committed_letter = None
+last_hand_time = time.time()
+
+_speech_proc = None
+
+
+def speak(text):
+    global _speech_proc
+    if _speech_proc is not None and _speech_proc.poll() is None:
+        _speech_proc.terminate()
+    if sys.platform == 'darwin':
+        _speech_proc = subprocess.Popen(['say', '-v', 'Paulina', str(text)])
+    elif sys.platform.startswith('linux'):
+        _speech_proc = subprocess.Popen(['espeak', '-v', 'es', str(text)])
+    else:
+        _speech_proc = subprocess.Popen(
+            ['powershell', '-Command',
+             f'Add-Type -AssemblyName System.Speech; '
+             f'(New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak("{text}")']
+        )
 
 while True:
     ok, frame = cap.read()
@@ -91,6 +167,7 @@ while True:
     current_dist = None
 
     if result.multi_hand_landmarks:
+        last_hand_time = time.time()
         for handslms in result.multi_hand_landmarks:
             points = []
             for lm in handslms.landmark:
@@ -123,6 +200,21 @@ while True:
     else:
         most_common, count = None, 0
 
+    # commit a letter to the sentence when the smoothed label changes
+    stable = most_common is not None and count >= (SMOOTHING_WINDOW // 2 + 1)
+    if stable and most_common != last_committed_letter:
+        sentence_buffer += str(most_common)
+        last_committed_letter = most_common
+
+    # if no hand seen for a while and we have something, segment + speak it
+    if sentence_buffer and (time.time() - last_hand_time) > PAUSE_SECONDS:
+        words = segment_text(sentence_buffer)
+        spoken = " ".join(words) if words else sentence_buffer
+        print(f"Speaking: {spoken}")
+        speak(spoken)
+        sentence_buffer = ""
+        last_committed_letter = None
+
     if db_features is None:
         draw_top_banner(frame, "No gestures.csv — run save_gestures.py first",
                         (0, 0, 255))
@@ -136,6 +228,9 @@ while True:
     else:
         draw_top_banner(frame, "Show your hand to the camera",
                         (200, 200, 200))
+
+    sentence_text = sentence_buffer if sentence_buffer else "..."
+    draw_bottom_banner(frame, f"Sentence: {sentence_text}", (255, 255, 255))
 
     cv2.imshow('Output', frame)
     if cv2.waitKey(1) & 0xFF == ord('q'):
