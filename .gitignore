@@ -1,2 +1,4 @@
 sign_bridge_venv
 gestures.csv
+.DS_Store
+__pycache__/
